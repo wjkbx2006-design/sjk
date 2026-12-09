@@ -1,7 +1,7 @@
 // ✏️ 网站的所有文字内容都在这里改，不用动组件代码
 
 export const site = {
-  title: '我们的作品集',
+  title: '数据库',
   tagline: '两个人，一起创造有趣的东西',
   intro: '我们是一个小团队，专注于网页设计、前端开发和视觉创意。下面是我们最近做的一些项目。',
   email: 'hello@example.com',
