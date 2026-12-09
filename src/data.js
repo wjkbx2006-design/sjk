@@ -2,7 +2,7 @@
 
 export const site = {
   title: '数据库',
-  tagline: '两个人，一起创造有趣的东西',
+  tagline: '苏威加油，一起创造有趣的东西',
   intro: '我们是一个小团队，专注于网页设计、前端开发和视觉创意。下面是我们最近做的一些项目。',
   email: 'hello@example.com',
 }
