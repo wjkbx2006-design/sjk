@@ -5,7 +5,10 @@ export default function Hero() {
     <section id="top" className="hero">
       <h1>{site.tagline}</h1>
       <p>{site.intro}</p>
-      <a href="#projects" className="btn">查看作品 ↓</a>
+      <div style={{ display: 'flex', gap: '0.8rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+        <a href="/boan/" className="btn">进入泊岸工作台 →</a>
+        <a href="#projects" className="btn" style={{ background: 'transparent', border: '1px solid rgba(255,255,255,0.25)' }}>查看作品 ↓</a>
+      </div>
     </section>
   )
 }

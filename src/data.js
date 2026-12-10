@@ -28,6 +28,14 @@ export const members = [
 // image 可以是网络图片地址，也可以把图片放进 public/images/ 后写成 '/images/xxx.png'
 export const projects = [
   {
+    title: '泊岸客房管理工作台',
+    description: '酒店客房、预订入住、团队账务、保洁维修与财务对账工作台（课堂演示版）。',
+    tags: ['开发', '数据库'],
+    image: 'https://images.unsplash.com/photo-1566073771259-6a8506099945?w=800&q=60',
+    link: '/boan/',
+    author: 'kaakaakaa',
+  },
+  {
     title: '天气小助手',
     description: '一个简洁的天气查询网页，支持城市搜索和未来 7 天预报。',
     tags: ['开发'],
