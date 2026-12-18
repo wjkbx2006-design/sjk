@@ -33,10 +33,21 @@ check('wrong password', (await call('/api/login', { username: 'manager', passwor
 check('login frontdesk', (await login('frontdesk')).ok);
 let s = (await call('/api/state')).data;
 check('state loads', s.rooms.length === 9 && s.mode === '课堂演示', `clock ${s.clock}`);
+const newRoom = { room_no: 'a-305', room_type_id: 'rt_std', responsible_user_id: 'u_housekeeper' };
+check('frontdesk cannot create rooms', (await act('create_room', newRoom)).status === 403);
+check('frontdesk cannot remove rooms', (await act('remove_room', { room_id: 'r_105' })).status === 403);
 check('csrf required', (await call('/api/action', { action: 'quote', payload: {} }, 'POST').then(async () => { const c = csrf; csrf = 'bad'; const r = await act('quote', {}); csrf = c; return r; })).status === 403);
 
 const today = s.clock.slice(0, 10);
 const plus = n => { const t = new Date(`${today}T00:00:00Z`); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
+const stay = { mode: 'NIGHT', start_at: `${today}T14:00`, end_at: `${plus(2)}T12:00` };
+const availability = (await act('room_availability', stay)).data.rooms;
+const byNumber = number => availability.find(room => room.room_no === number);
+check('all rooms show individual availability', availability.length === 9
+  && byNumber('101').status === 'OCCUPIED' && byNumber('301').status === 'RESERVED'
+  && byNumber('102').status === 'AVAILABLE' && byNumber('102').total === 53600);
+const stale = await act('create_group', { ...stay, room_ids: ['r_102'], name: '过期报价', request_no: 'STALE-PRICE', guest_id: s.guests[0].id, expected_total: 1 });
+check('reject changed total', stale.status === 409);
 let r = await act('quote', { mode: 'NIGHT', room_ids: ['r_102', 'r_201'], start_at: `${today}T14:00`, end_at: `${plus(2)}T12:00` });
 check('quote 2 rooms 2 nights', r.ok && r.data.total === (26800 + 29800) * 2, JSON.stringify(r.data ?? r.error));
 r = await act('quote', { mode: 'NIGHT', room_ids: ['r_101'], start_at: `${today}T14:00`, end_at: `${plus(1)}T12:00` });
@@ -90,11 +101,30 @@ check('frontdesk request adjustment', r.ok, r.error);
 
 check('login housekeeper', (await login('housekeeper')).ok);
 s = (await call('/api/state')).data;
+check('housekeeping sees no guest or billing records',
+  ['guests','bookings','groups','charges','payments','users','adjustments','archives','reconciliations'].every(key => s[key].length === 0)
+  && s.rooms.every(room => !room.occupant_group));
+check('housekeeping cannot create bookings', (await act('create_group')).status === 403);
 const pend = s.tasks.filter(t => t.status === 'PENDING');
 r = await act('clean', { task_id: pend[0].id });
 check('clean task', r.ok, r.error);
 
+check('login auditor', (await login('auditor')).ok);
+const auditState = (await call('/api/state')).data;
+check('auditor contact details masked', auditState.guests.every(guest =>
+  guest.phone.includes('*') && !('document_last4' in guest) && !('verification_reference' in guest)));
+check('auditor is read only', (await act('clean')).status === 403);
 check('login manager', (await login('manager')).ok);
+const created = await act('create_room', newRoom);
+const roomId = created.data?.id;
+check('manager creates room', created.ok && created.data.room_no === 'A-305');
+check('reject duplicate room number', (await act('create_room', { ...newRoom, room_no: 'A-305' })).status === 409);
+check('cannot remove occupied room', (await act('remove_room', { room_id: 'r_101' })).status === 409);
+check('remove room', (await act('remove_room', { room_id: roomId })).ok);
+check('removed room disappears', !(await call('/api/state')).data.rooms.some(room => room.id === roomId));
+check('stale update cannot reopen room', (await act('update_room', { room_id: roomId, active: true, responsible_user_id: 'u_housekeeper' })).status === 404);
+const restored = await act('create_room', newRoom);
+check('restore same room', restored.data?.restored && restored.data.id === roomId);
 s = (await call('/api/state')).data;
 check('manager sees users', s.users.length === 5 && !('password_hash' in s.users[0]));
 const adj = s.adjustments.find(a => a.status === 'PENDING');
@@ -106,6 +136,9 @@ r = await act('review_adjustment', { adjustment_id: s.adjustments.find(a => a.st
 check('cannot self-approve', !r.ok, r.error);
 r = await act('schedule_maintenance', { room_id: 'r_105', start_at: `${plus(1)}T09:00`, end_at: `${plus(1)}T11:00`, reason: '换灯泡' });
 check('schedule maintenance', r.ok, r.error);
+const duringRepair = await act('room_availability', { mode: 'HOURLY', start_at: `${plus(1)}T09:00`, end_at: `${plus(1)}T11:00` });
+check('hourly maintenance status', duringRepair.data.rooms.find(room => room.room_no === '105').status === 'MAINTENANCE');
+check('maintenance blocks removal', (await act('remove_room', { room_id: 'r_105' })).status === 409);
 r = await act('set_calendar', { room_type_id: 'rt_family', stay_date: plus(5), is_open: false, reason: '包场' });
 check('set calendar', r.ok, r.error);
 r = await act('quote', { mode: 'NIGHT', room_ids: ['r_302'], start_at: `${plus(5)}T14:00`, end_at: `${plus(6)}T12:00` });
@@ -124,7 +157,18 @@ r = await act('backup_drill', {});
 check('backup drill', r.ok && r.data.passed, r.error);
 r = await act('close_business_day', {});
 check('close day (overdue 101 expected? clock +2d)', true, r.data?.message || r.error);
+const sessionCookie = cookie;
+const sessionCsrf = csrf;
+csrf = '';
+check('logout requires CSRF', (await call('/api/logout', {})).status === 403);
+csrf = sessionCsrf;
 check('logout', (await call('/api/logout', {})).ok);
 check('state after logout 401', (await call('/api/state')).status === 401);
+cookie = sessionCookie;
+check('logout revokes server session', (await call('/api/state')).status === 401);
+const crossSite = await handle(new Request(base + '/api/login', {
+  method: 'POST', headers: { Origin: 'https://other.invalid', 'Content-Type': 'application/json' }, body: '{}',
+}));
+check('cross-site login rejected', crossSite.status === 403);
 console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
 process.exit(failures ? 1 : 0);

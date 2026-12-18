@@ -6,7 +6,7 @@ const SESSION_HOURS = 12;
 const PBKDF2_ITERATIONS = 10000;
 const MODE_LABEL = '课堂演示';
 const ROLE_LABELS = { MANAGER: '值班经理', FRONTDESK: '前台接待', HOUSEKEEPER: '客房保洁', AUDITOR: '财务审计' };
-const FRONT_ACTIONS = new Set(['quote', 'create_group', 'register_guest', 'verify_guest', 'add_guest', 'checkin', 'extend', 'change_room', 'checkout', 'cancel_booking', 'add_charge', 'record_payment', 'close_group', 'create_intent', 'demo_gateway_pay', 'request_adjustment']);
+const FRONT_ACTIONS = new Set(['quote', 'room_availability', 'create_group', 'register_guest', 'verify_guest', 'add_guest', 'checkin', 'extend', 'change_room', 'checkout', 'cancel_booking', 'add_charge', 'record_payment', 'close_group', 'create_intent', 'demo_gateway_pay', 'request_adjustment']);
 
 // ---------- 通用工具 ----------
 class HttpError extends Error {
@@ -15,7 +15,10 @@ class HttpError extends Error {
 const fail = (message, status = 400) => { throw new HttpError(status, message); };
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), {
   status,
-  headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers },
+  headers: {
+    'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', ...headers,
+  },
 });
 const uid = prefix => `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -59,23 +62,29 @@ async function loadDb(env) {
       await env.DB.prepare('CREATE TABLE IF NOT EXISTS boan_store (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at TEXT)').run();
       tableReady = true;
     }
-    const row = await env.DB.prepare('SELECT v FROM boan_store WHERE k = ?').bind('db').first();
-    if (row) return JSON.parse(row.v);
-    const db = seed();
-    await saveDb(env, db);
-    return db;
+    const read = () => env.DB.prepare('SELECT v FROM boan_store WHERE k = ?').bind('db').first();
+    let row = await read();
+    if (!row) {
+      await env.DB.prepare('INSERT OR IGNORE INTO boan_store (k, v, updated_at) VALUES (?, ?, ?)')
+        .bind('db', JSON.stringify(seed()), new Date().toISOString()).run();
+      row = await read();
+    }
+    return { db: JSON.parse(row.v), original: row.v };
   }
   globalThis.__boanDb ||= seed();
-  return globalThis.__boanDb;
+  return { db: structuredClone(globalThis.__boanDb), original: globalThis.__boanDb };
 }
-async function saveDb(env, db) {
+async function saveDb(env, db, original) {
   const now = Date.now();
   for (const [token, s] of Object.entries(db.sessions)) if (s.expires < now) delete db.sessions[token];
   if (db.audit.length > 400) db.audit = db.audit.slice(-400);
   if (env.DB) {
-    await env.DB.prepare('INSERT INTO boan_store (k, v, updated_at) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at')
-      .bind('db', JSON.stringify(db), new Date().toISOString()).run();
+    // 所有业务共用一行。只有读取的快照仍然有效时才能写回，避免覆盖并发预订。
+    const result = await env.DB.prepare('UPDATE boan_store SET v = ?, updated_at = ? WHERE k = ? AND v = ?')
+      .bind(JSON.stringify(db), new Date().toISOString(), 'db', original).run();
+    if (result.meta.changes !== 1) fail('数据已被其他操作更新，请刷新后重试。', 409);
   } else {
+    if (globalThis.__boanDb !== original) fail('数据已更新，请刷新后重试。', 409);
     globalThis.__boanDb = db;
   }
 }
@@ -157,39 +166,21 @@ function readCookie(request, name) {
   const cookie = request.headers.get('Cookie') || '';
   for (const part of cookie.split(';')) {
     const [k, ...v] = part.trim().split('=');
-    if (k === name) return decodeURIComponent(v.join('='));
+    if (k === name) return v.join('=');
   }
   return '';
 }
 function sessionCookie(request, token, maxAge) {
   const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
-  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
 }
-async function signPayload(payload, secret) {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload)));
-}
-async function makeFallbackToken(session, env) {
-  const secret = env.SESSION_SECRET || 'boan-demo-fallback-v1';
-  const raw = btoa(JSON.stringify(session));
-  return `fb.${raw}.${await signPayload(raw, secret)}`;
-}
-async function parseFallbackToken(token, env) {
-  if (!token.startsWith('fb.')) return null;
-  const [, raw, sig] = token.split('.');
-  if (!raw || !sig) return null;
-  const expected = await signPayload(raw, env.SESSION_SECRET || 'boan-demo-fallback-v1');
-  if (sig !== expected) return null;
-  try { return JSON.parse(atob(raw)); } catch { return null; }
-}
-async function currentSession(db, request, env) {
+function currentSession(db, request) {
   const token = readCookie(request, SESSION_COOKIE);
-  if (!token) return null;
-  let session = db.sessions[token];
-  if (!session && !env.DB) session = await parseFallbackToken(token, env);
-  if (!session || session.expires < Date.now()) return null;
+  if (!/^[a-f0-9]{48}$/.test(token)) return null;
+  const session = db.sessions[token];
+  if (!session || !(session.expires > Date.now())) return null;
   const user = db.users.find(u => u.id === session.user_id && Number(u.active));
-  if (!user) return null;
+  if (!user || !Object.hasOwn(ROLE_LABELS, user.role)) return null;
   return { token, session, user };
 }
 function can(user, action) {
@@ -224,12 +215,17 @@ function findConflict(db, roomId, start, end, excludeBookingId = '') {
     const [s, e] = bookingWindow(db, b);
     if (s < end && start < e) {
       const g = db.groups.find(x => x.id === b.group_id);
-      return `与订单 ${g?.group_no || ''}（${fmt(s)} 至 ${fmt(e)}）时段冲突`;
+      return {
+        status: b.status === 'IN_HOUSE' ? 'OCCUPIED' : 'RESERVED',
+        message: `与订单 ${g?.group_no || ''}（${fmt(s)} 至 ${fmt(e)}）时段冲突`,
+      };
     }
   }
   for (const m of db.maintenance) {
     if (m.room_id !== roomId || m.status !== 'PLANNED') continue;
-    if (toMs(m.start_at) < end && start < toMs(m.end_at)) return `与维修计划（${m.start_at.replace('T', ' ')} 至 ${m.end_at.replace('T', ' ')}）时段冲突`;
+    if (toMs(m.start_at) < end && start < toMs(m.end_at)) {
+      return { status: 'MAINTENANCE', message: `与维修计划（${fmt(toMs(m.start_at))} 至 ${fmt(toMs(m.end_at))}）时段冲突` };
+    }
   }
   return '';
 }
@@ -258,29 +254,39 @@ function normalizeStay(db, mode, startAt, endAt) {
   }
   fail('住宿类型不正确。');
 }
-function quoteRooms(db, mode, roomIds, startAt, endAt, excludeBookingId = '') {
+function quoteRoom(db, room, stay) {
+  if (!Number(room.active)) return { status: 'PAUSED', message: '已停用' };
+  const start = toMs(stay.start);
+  const conflict = findConflict(db, room.id, start, toMs(stay.end));
+  if (conflict) return conflict;
+  if (start <= clockMs(db) && room.clean_state === 'DIRTY') {
+    return { status: 'DIRTY', message: '待保洁，暂时无法入住' };
+  }
+  const lines = [];
+  const base = { room_id: room.id, room_no: room.room_no };
+  for (let i = 0; i < (stay.nights || 1); i++) {
+    const day = stay.nights ? addDays(stay.sd, i) : dateOf(stay.start);
+    if (!isOpen(db, room.room_type_id, day)) return { status: 'CLOSED', message: `在 ${day} 暂停预订` };
+    const rate = priceFor(db, room.room_type_id, day);
+    if (stay.nights) {
+      lines.push({ ...base, day, description: `${day} 间夜房费`, amount: rate.nightly, service_at: `${day}T14:00` });
+    } else {
+      lines.push({ ...base, day, description: `小时房 ${stay.minutes / 60} 小时`, amount: Math.round(rate.hourly * stay.minutes / 60), service_at: stay.start });
+    }
+  }
+  return { status: 'AVAILABLE', lines, total: lines.reduce((sum, line) => sum + line.amount, 0) };
+}
+
+function quoteRooms(db, mode, roomIds, startAt, endAt) {
   if (!Array.isArray(roomIds) || !roomIds.length) fail('请至少选择一间客房。');
   if (new Set(roomIds).size !== roomIds.length) fail('客房选择重复。');
   const stay = normalizeStay(db, mode, startAt, endAt);
   const lines = [];
   for (const id of roomIds) {
-    const room = db.rooms.find(r => r.id === id);
-    if (!room) fail('所选客房不存在。');
-    if (!Number(room.active)) fail(`${room.room_no} 已停用，不能预订。`);
-    const conflict = findConflict(db, room.id, toMs(stay.start), toMs(stay.end), excludeBookingId);
-    if (conflict) fail(`${room.room_no} ${conflict}，请换房或调整时段。`);
-    if (mode === 'NIGHT') {
-      for (let i = 0; i < stay.nights; i++) {
-        const day = addDays(stay.sd, i);
-        if (!isOpen(db, room.room_type_id, day)) fail(`${room.room_no}（${roomType(db, room).name}）在 ${day} 暂停预订。`);
-        lines.push({ room_id: room.id, room_no: room.room_no, day, description: `${day} 间夜房费`, amount: priceFor(db, room.room_type_id, day).nightly, service_at: `${day}T14:00` });
-      }
-    } else {
-      const day = dateOf(stay.start);
-      if (!isOpen(db, room.room_type_id, day)) fail(`${room.room_no}（${roomType(db, room).name}）在 ${day} 暂停预订。`);
-      const hourly = priceFor(db, room.room_type_id, day).hourly;
-      lines.push({ room_id: room.id, room_no: room.room_no, day, description: `小时房 ${stay.minutes / 60} 小时`, amount: Math.round(hourly * stay.minutes / 60), service_at: stay.start });
-    }
+    const room = needRoom(db, id);
+    const quote = quoteRoom(db, room, stay);
+    if (quote.status !== 'AVAILABLE') fail(`${room.room_no} ${quote.message}，请换房或调整时段。`, 409);
+    lines.push(...quote.lines);
   }
   return { stay, lines, total: lines.reduce((n, l) => n + l.amount, 0) };
 }
@@ -291,7 +297,11 @@ function groupTotals(db, g) {
 }
 function needGroup(db, id) { const g = db.groups.find(x => x.id === id); if (!g) fail('团队订单不存在。'); return g; }
 function needBooking(db, id) { const b = db.bookings.find(x => x.id === id); if (!b) fail('住宿明细不存在。'); return b; }
-function needRoom(db, id) { const r = db.rooms.find(x => x.id === id); if (!r) fail('客房不存在。'); return r; }
+function needRoom(db, id) {
+  const room = db.rooms.find(r => r.id === id && !r.retired);
+  if (!room) fail('客房不存在或已移除。', 404);
+  return room;
+}
 function guestVerified(db, g) {
   if (!g || g.verification_result !== 'VERIFIED') return false;
   return !g.verification_valid_until || g.verification_valid_until > clockStr(db);
@@ -303,7 +313,7 @@ function buildState(db, user, csrf) {
   const today = dateOf(clock);
   const inHouse = new Map(db.bookings.filter(b => b.status === 'IN_HOUSE').map(b => [b.room_id, b]));
   const groupName = id => db.groups.find(g => g.id === id);
-  const rooms = db.rooms.map(r => {
+  const rooms = db.rooms.filter(r => !r.retired).map(r => {
     const t = roomType(db, r);
     const p = priceFor(db, t.id, today);
     const b = inHouse.get(r.id);
@@ -312,8 +322,29 @@ function buildState(db, user, csrf) {
     else if (b) current_state = 'OCCUPIED';
     else if (r.clean_state === 'DIRTY') current_state = 'DIRTY';
     else if (activeMaintenance(db, r.id)) current_state = 'MAINTENANCE';
-    return { ...r, room_type_name: t.name, capacity: t.capacity, nightly_rate: p.nightly, hourly_rate: p.hourly, current_state, occupant_group: b ? groupName(b.group_id)?.name || '' : '' };
+    const occupant_group = b && user.role !== 'HOUSEKEEPER' ? groupName(b.group_id)?.name || '' : '';
+    return { ...r, room_type_name: t.name, capacity: t.capacity, nightly_rate: p.nightly, hourly_rate: p.hourly, current_state, occupant_group };
   }).sort((a, b) => a.room_no.localeCompare(b.room_no));
+  const byNewest = (a, b) => String(b.created_at).localeCompare(String(a.created_at));
+  const common = {
+    mode: MODE_LABEL, database: db.__storage, clock, csrf,
+    user: { id: user.id, username: user.username, display_name: user.display_name, role: user.role, employee_id: user.employee_id },
+    rooms, room_types: db.room_types,
+    tasks: db.tasks.map(t => ({ ...t, room_no: db.rooms.find(r => r.id === t.room_id)?.room_no || '—' })).sort(byNewest),
+    maintenance: db.maintenance.map(m => ({ ...m, room_no: db.rooms.find(r => r.id === m.room_id)?.room_no }))
+      .sort((a, b) => b.start_at.localeCompare(a.start_at)),
+    calendar: [...db.calendar].sort((a, b) => b.stay_date.localeCompare(a.stay_date)),
+  };
+  if (user.role === 'HOUSEKEEPER') {
+    return { ...common, guests: [], bookings: [], groups: [], charges: [], payments: [], users: [],
+      archives: [], adjustments: [], reconciliations: [], rates: [] };
+  }
+  const guests = [...db.guests].sort(byNewest);
+  const protectedGuests = user.role === 'AUDITOR' ? guests.map(guest => ({
+    id: guest.id, name: guest.name, document_type: guest.document_type,
+    verification_result: guest.verification_result, verification_valid_until: guest.verification_valid_until,
+    phone: guest.phone.length > 5 ? guest.phone.slice(0, 3) + '****' + guest.phone.slice(-2) : '****',
+  })) : guests;
   const bookings = db.bookings.map(b => {
     const room = db.rooms.find(r => r.id === b.room_id);
     const guest = db.guests.find(g => g.id === b.guest_id);
@@ -321,33 +352,33 @@ function buildState(db, user, csrf) {
   }).sort((a, b) => b.start_at.localeCompare(a.start_at));
   const groups = db.groups.map(g => ({ ...g, ...groupTotals(db, g), booking_count: db.bookings.filter(b => b.group_id === g.id).length }))
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.group_no.localeCompare(a.group_no));
-  const byNewest = (a, b) => String(b.created_at).localeCompare(String(a.created_at));
   return {
-    mode: MODE_LABEL,
-    database: db.__storage,
-    clock,
-    csrf,
-    user: { id: user.id, username: user.username, display_name: user.display_name, role: user.role, employee_id: user.employee_id },
-    rooms,
-    room_types: db.room_types,
-    guests: [...db.guests].sort(byNewest),
+    ...common,
+    guests: protectedGuests,
     groups,
     bookings,
     charges: [...db.charges].sort((a, b) => a.service_at.localeCompare(b.service_at)),
     payments: [...db.payments].sort(byNewest),
-    tasks: db.tasks.map(t => ({ ...t, room_no: db.rooms.find(r => r.id === t.room_id)?.room_no || '—' })).sort(byNewest),
-    maintenance: [...db.maintenance].sort((a, b) => b.start_at.localeCompare(a.start_at)),
     rates: [...db.rates].sort((a, b) => b.stay_date.localeCompare(a.stay_date)),
-    calendar: [...db.calendar].sort((a, b) => b.stay_date.localeCompare(a.stay_date)),
     adjustments: db.adjustments.map(a => ({ ...a, group_no: groupName(a.group_id)?.group_no || '—', requester_name: db.users.find(u => u.id === a.requested_by)?.display_name || a.requested_by })).sort(byNewest),
     reconciliations: [...db.reconciliations].sort(byNewest),
-    users: user.role === 'MANAGER' ? db.users.map(({ password_hash, ...u }) => u) : [],
-    archives: [...db.archives].sort(byNewest),
+    users: user.role === 'MANAGER' ? db.users.map(({ id, employee_id, username, display_name, role, active, created_at }) =>
+      ({ id, employee_id, username, display_name, role, active, created_at })) : [],
+    archives: user.role === 'MANAGER' ? [...db.archives].sort(byNewest) : [],
   };
 }
 
 // ---------- 业务操作 ----------
 const actions = {
+  room_availability(db, user, p) {
+    const stay = normalizeStay(db, p.mode, p.start_at, p.end_at);
+    const rooms = db.rooms.filter(room => !room.retired).map(room => {
+      const { status, lines, total } = quoteRoom(db, room, stay);
+      return { id: room.id, room_no: room.room_no, room_type_name: roomType(db, room).name, status, total, lines };
+    });
+    return { rooms };
+  },
+
   quote(db, user, p) {
     const q = quoteRooms(db, p.mode, p.room_ids, p.start_at, p.end_at);
     return { total: q.total, lines: q.lines.map(({ room_id, room_no, description, amount }) => ({ room_id, room_no, description, amount })) };
@@ -361,6 +392,7 @@ const actions = {
     const guest = db.guests.find(g => g.id === p.guest_id);
     if (!guest) fail('请选择已登记的联系人。');
     const q = quoteRooms(db, p.mode, p.room_ids, p.start_at, p.end_at);
+    if (p.expected_total !== undefined && p.expected_total !== q.total) fail('房价已更新，请确认新的合计金额。', 409);
     const now = clockStr(db);
     const group = { id: uid('grp'), group_no: nextGroupNo(db, dateOf(now)), name, status: 'OPEN', contact_guest_id: guest.id, archived: false, request_no: requestNo, created_at: now };
     db.groups.push(group);
@@ -459,7 +491,7 @@ const actions = {
       lines.push({ description: `${room.room_no} · 小时房续住 ${minutes / 60} 小时`, amount: Math.round(hourly * minutes / 60), service_at: b.end_at });
     }
     const conflict = findConflict(db, room.id, oldEnd, newEnd, b.id);
-    if (conflict) fail(`${room.room_no} ${conflict}，不能续住，可考虑换房。`);
+    if (conflict) fail(`${room.room_no} ${conflict.message}，不能续住，可考虑换房。`);
     const now = clockStr(db);
     for (const l of lines) db.charges.push({ id: uid('ch'), group_id: b.group_id, booking_id: b.id, kind: 'ROOM', ...l, created_at: now, created_by: user.id });
     b.end_at = fmt(newEnd);
@@ -479,7 +511,7 @@ const actions = {
     const capacity = roomType(db, to).capacity;
     if ((b.guest_ids || [b.guest_id]).length > capacity) fail(`${to.room_no} 最多入住 ${capacity} 人。`);
     const conflict = findConflict(db, to.id, clockMs(db), Math.max(toMs(b.end_at), clockMs(db) + 15 * 60000), b.id);
-    if (conflict) fail(`${to.room_no} ${conflict}，换房已撤回。`);
+    if (conflict) fail(`${to.room_no} ${conflict.message}，换房已撤回。`);
     b.room_id = to.id;
     from.clean_state = 'DIRTY';
     const now = clockStr(db);
@@ -662,6 +694,44 @@ const actions = {
     return {};
   },
 
+  create_room(db, user, p) {
+    const number = typeof p.room_no === 'string' ? p.room_no.trim() : '';
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,11}$/.test(number)) fail('房号应为 1 至 12 位字母、数字或短横线，首位须为字母或数字。');
+    const roomNo = number.toUpperCase();
+    const existing = db.rooms.find(r => r.room_no.toUpperCase() === roomNo);
+    if (existing && !existing.retired) fail('该房号已存在，请更换房号。', 409);
+    const type = db.room_types.find(t => t.id === p.room_type_id);
+    if (!type) fail('请选择有效房型。');
+    const owner = db.users.find(u => u.id === p.responsible_user_id && Number(u.active));
+    if (!owner) fail('请选择在职负责人。');
+    const room = existing || { id: uid('r'), room_no: roomNo };
+    Object.assign(room, {
+      room_type_id: type.id, employee_id: owner.employee_id,
+      active: 1, clean_state: 'CLEAN', retired: false,
+    });
+    if (!existing) db.rooms.push(room);
+    audit(db, user, existing ? 'restore_room' : 'create_room', `${roomNo} · ${type.name} · ${owner.display_name}`);
+    return { id: room.id, room_no: roomNo, restored: Boolean(existing) };
+  },
+
+  remove_room(db, user, p) {
+    const room = needRoom(db, p.room_id);
+    if (db.bookings.some(b => b.room_id === room.id && ['RESERVED', 'IN_HOUSE'].includes(b.status))) {
+      fail('客房仍有预订或在住客人，请先处理住宿明细。', 409);
+    }
+    if (db.tasks.some(t => t.room_id === room.id && t.status === 'PENDING')) {
+      fail('请先完成该客房的保洁任务。', 409);
+    }
+    const now = clockMs(db);
+    if (db.maintenance.some(m => m.room_id === room.id && m.status === 'PLANNED' && toMs(m.end_at) > now)) {
+      fail('客房仍有未结束的维修计划，请先处理维修。', 409);
+    }
+    room.active = 0;
+    room.retired = true;
+    audit(db, user, 'remove_room', room.room_no);
+    return { id: room.id };
+  },
+
   update_room(db, user, p) {
     const room = needRoom(db, p.room_id);
     const target = db.users.find(u => u.id === p.responsible_user_id && Number(u.active));
@@ -683,7 +753,7 @@ const actions = {
     if (end <= start) fail('结束时间必须晚于开始时间。');
     const reason = str(p.reason, 200, '维修原因');
     const conflict = findConflict(db, room.id, start, end);
-    if (conflict) fail(`${room.room_no} ${conflict}。`);
+    if (conflict) fail(`${room.room_no} ${conflict.message}。`);
     db.maintenance.push({ id: uid('mt'), room_id: room.id, start_at: fmt(start), end_at: fmt(end), reason, status: 'PLANNED', created_at: clockStr(db), created_by: user.id });
     audit(db, user, 'schedule_maintenance', `${room.room_no} ${fmt(start)}~${fmt(end)}`);
     return {};
@@ -725,7 +795,7 @@ const actions = {
     if (!/^[A-Za-z0-9_.-]{3,60}$/.test(username)) fail('登录账号只能包含字母、数字、下划线、点和短横线，至少 3 位。');
     if (db.users.some(u => u.username.toLowerCase() === username.toLowerCase())) fail('该登录账号已存在。');
     const display_name = str(p.display_name, 80, '显示姓名');
-    if (!ROLE_LABELS[p.role]) fail('请选择岗位。');
+    if (typeof p.role !== 'string' || !Object.hasOwn(ROLE_LABELS, p.role)) fail('请选择岗位。');
     const password = String(p.password || '');
     if (password.length < 12) fail('初始密码至少 12 个字符。');
     if (password.length > 128) fail('密码过长。');
@@ -823,9 +893,21 @@ export async function handle(request, env = {}) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '');
     const method = request.method.toUpperCase();
-    const db = await loadDb(env);
+    if (method === 'POST') {
+      const origin = request.headers.get('Origin');
+      if ((origin && origin !== url.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+        fail('拒绝跨站请求。', 403);
+      }
+      const mime = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+      if (mime !== 'application/json') fail('请求须使用 application/json。', 415);
+      if (Number(request.headers.get('Content-Length')) > 1048576) fail('请求内容过大。', 413);
+    }
+    const { db, original } = await loadDb(env);
     db.__storage = env.DB ? 'Cloudflare D1 数据库' : '临时内存（未绑定数据库，数据可能被重置）';
-    const persist = async () => { const { __storage, ...rest } = db; await saveDb(env, env.DB ? rest : db); };
+    const persist = async () => {
+      const { __storage, ...rest } = db;
+      await saveDb(env, rest, original);
+    };
 
     if (path === '/api/health' && method === 'GET') {
       return json({ ok: true, data: { mode: 'demo', database: db.__storage, clock: clockStr(db) } });
@@ -834,44 +916,66 @@ export async function handle(request, env = {}) {
     let body = {};
     if (method === 'POST') {
       const text = await request.text();
-      if (text.length > 1024 * 1024 + 4096) fail('请求内容过大。', 413);
+      if (new TextEncoder().encode(text).length > 1048576) fail('请求内容过大。', 413);
       try { body = text ? JSON.parse(text) : {}; } catch { fail('请求格式不正确。'); }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) fail('请输入有效的 JSON 对象。');
     }
 
     if (path === '/api/login' && method === 'POST') {
-      const username = String(body.username || '').trim();
-      const password = String(body.password || '');
+      if (typeof body.username !== 'string' || typeof body.password !== 'string'
+          || body.username.length > 60 || body.password.length > 128) fail('用户名或密码格式无效。');
+      const username = body.username.trim();
+      const password = body.password;
       const user = db.users.find(u => u.username.toLowerCase() === username.toLowerCase());
-      if (!user || !(await checkPassword(password, user.password_hash))) fail('用户名或密码不正确。', 401);
-      if (!Number(user.active)) fail('该账号已停用，请联系经理。', 401);
+      const now = Date.now();
+      if (user?.locked_until > now) fail('登录暂时锁定，请稍后再试。', 429);
+      const valid = await checkPassword(password, user?.password_hash || db.users[0].password_hash);
+      if (!user || !Number(user.active) || !valid) {
+        if (user && Number(user.active)) {
+          user.failed_count = (user.failed_count || 0) + 1;
+          if (user.failed_count >= 5) {
+            user.locked_until = now + 15 * 60000;
+            user.failed_count = 0;
+          }
+          await persist();
+        }
+        fail('用户名或密码不正确。', 401);
+      }
+      user.failed_count = 0;
+      user.locked_until = 0;
       const csrf = hex(crypto.getRandomValues(new Uint8Array(16)));
       const session = { user_id: user.id, csrf, expires: Date.now() + SESSION_HOURS * 3600e3 };
-      const token = env.DB ? hex(crypto.getRandomValues(new Uint8Array(24))) : await makeFallbackToken(session, env);
+      const token = hex(crypto.getRandomValues(new Uint8Array(24)));
+      const previous = currentSession(db, request);
+      if (previous) delete db.sessions[previous.token];
       db.sessions[token] = session;
       audit(db, user, 'login', '');
       await persist();
       return json({ ok: true, data: { csrf, user: { id: user.id, username: user.username, display_name: user.display_name, role: user.role } } }, 200, { 'Set-Cookie': sessionCookie(request, token, SESSION_HOURS * 3600) });
     }
 
-    const auth = await currentSession(db, request, env);
+    const auth = currentSession(db, request);
+    if (!auth) fail('登录已失效，请重新登录。', 401);
+    if (method === 'POST' && request.headers.get('X-CSRF-Token') !== auth.session.csrf) {
+      fail('页面已过期，请刷新后重试。', 403);
+    }
     if (path === '/api/logout' && method === 'POST') {
-      if (auth) { delete db.sessions[auth.token]; await persist(); }
+      delete db.sessions[auth.token];
+      await persist();
       return json({ ok: true, data: {} }, 200, { 'Set-Cookie': sessionCookie(request, '', 0) });
     }
-    if (!auth) fail('登录已失效，请重新登录。', 401);
 
     if (path === '/api/state' && method === 'GET') {
       return json({ ok: true, data: buildState(db, auth.user, auth.session.csrf) });
     }
 
     if (path === '/api/action' && method === 'POST') {
-      if (request.headers.get('X-CSRF-Token') !== auth.session.csrf) fail('页面已过期，请刷新后重试。', 403);
       const action = String(body.action || '');
       const handler = Object.prototype.hasOwnProperty.call(actions, action) ? actions[action] : null;
       if (!handler) fail('此操作尚未开放。', 404);
       if (!can(auth.user, action)) fail('当前账号没有此操作权限。', 403);
       const result = await handler(db, auth.user, body.payload && typeof body.payload === 'object' ? body.payload : {});
-      await persist();
+      if (action !== 'room_availability' && action !== 'quote') await persist();
       return json({ ok: true, data: result ?? {} });
     }
 
@@ -879,6 +983,6 @@ export async function handle(request, env = {}) {
   } catch (err) {
     if (err instanceof HttpError) return json({ ok: false, error: err.message }, err.status);
     console.error(err);
-    return json({ ok: false, error: `服务器内部错误：${err.message}` }, 500);
+    return json({ ok: false, error: '服务器处理失败，请稍后重试。' }, 500);
   }
 }

@@ -86,7 +86,7 @@ const roleLabels = {MANAGER:'值班经理',FRONTDESK:'前台接待',HOUSEKEEPER:
 const bookingLabels = {RESERVED:'待入住',IN_HOUSE:'在住',CHECKED_OUT:'已退房',CANCELLED:'已取消'};
 const groupLabels = {OPEN:'未结账',CLOSED:'已结账',CANCELLED:'已取消'};
 const roomLabels = {AVAILABLE:'空净房',OCCUPIED:'在住',DIRTY:'待保洁',MAINTENANCE:'维修中',PAUSED:'已停用'};
-const roomClasses = {AVAILABLE:'available',OCCUPIED:'occupied',DIRTY:'dirty',MAINTENANCE:'maintenance',PAUSED:'maintenance'};
+const roomClasses = {AVAILABLE:'available',OCCUPIED:'occupied',DIRTY:'dirty',MAINTENANCE:'maintenance',PAUSED:'paused'};
 const tones = {AVAILABLE:'green',OCCUPIED:'blue',DIRTY:'amber',MAINTENANCE:'red',PAUSED:'red',RESERVED:'purple',IN_HOUSE:'blue',CHECKED_OUT:'green',CANCELLED:'',OPEN:'amber',CLOSED:'green',PENDING:'amber',DONE:'green',APPROVED:'green',REJECTED:'red',VERIFIED:'green',MATCH:'green',MISMATCH:'red',MISSING_LOCAL:'amber',MISSING_PROVIDER:'amber'};
 const icons = {
  room:'<path d="M3 20V4h18v16M8 20v-5h8v5M7 8h2m6 0h2M7 11h2m6 0h2M2 20h20"/>',
@@ -121,8 +121,8 @@ let page = history.state?.workspace?.page || 'rooms';
 let roomFilter = 'ALL';
 let bookingFilter = 'ALL';
 let searchText = '';
-let csrf = sessionStorage.getItem('hotel.csrf') || '';
-let refreshing = false;
+let csrf = '';
+let refreshId = 0;
 const dialog = $('#action-dialog');
 
 const frontActions = new Set(['quote','create_group','register_guest','verify_guest','add_guest','checkin','extend','change_room','checkout','cancel_booking','add_charge','record_payment','close_group','create_intent','demo_gateway_pay','request_adjustment']);
@@ -139,15 +139,31 @@ function notify(message, type='success') {
 async function api(url, options={}) {
  const headers={'Content-Type':'application/json',...(options.method && options.method!=='GET' ? {'X-CSRF-Token':csrf} : {}),...(options.headers||{})};
  let response;try{response=await fetch(url,{credentials:'same-origin',...options,headers});}catch(_){throw new Error('无法连接本地服务，请确认启动窗口仍在运行。');}
+ if (response.status === 401 && url === '/api/action' && csrf === headers['X-CSRF-Token']) {
+  showLogin();
+  notify('登录已过期，请重新登录。', 'info');
+ }
  let result;try{result=await response.json();}catch(_){throw new Error('服务器返回了无法读取的响应，请检查服务窗口。');}
  if(!response.ok || result.ok===false){const err=new Error(typeof result.error==='string'?result.error:result.error?.message||`请求失败（${response.status}）`);err.status=response.status;throw err;}
  return result.data ?? result;
 }
 async function runAction(action,payload={}) { return api('/api/action',{method:'POST',body:JSON.stringify({action,payload})}); }
 async function refresh() {
- if(refreshing)return;refreshing=true;
- try{state=await api('/api/state');if(state.csrf){csrf=state.csrf;sessionStorage.setItem('hotel.csrf',csrf);}for(const key of ['rooms','room_types','guests','groups','bookings','charges','payments','tasks','maintenance','rates','calendar','adjustments','reconciliations','users','archives'])state[key] ||= [];render();}
- catch(err){if(err.status===401)showLogin();else throw err;}finally{refreshing=false;}
+ const requestId = ++refreshId;
+ try {
+  const next = await api('/api/state');
+  if (requestId !== refreshId) return;
+  state = next;
+  csrf = state.csrf;
+  for (const key of ['rooms','room_types','guests','groups','bookings','charges','payments','tasks','maintenance','rates','calendar','adjustments','reconciliations','users','archives']) {
+   state[key] ||= [];
+  }
+  render();
+ } catch (err) {
+  if (requestId !== refreshId) return;
+  if (err.status === 401) showLogin();
+  else throw err;
+ }
 }
 function addLoginButtonReveal(button) {
  const face = $('.login-button-face', button);
@@ -399,6 +415,11 @@ let loginSmoke;
 
 function showLogin() {
  if(dialog.open)dialog.close();
+ dialog.replaceChildren();
+ $('#toast-region').replaceChildren();
+ refreshId++;
+ csrf = '';
+ sessionStorage.removeItem('hotel.csrf');
  loginSmoke?.dispose();
  state = null;
  page = 'rooms';
@@ -501,7 +522,6 @@ function showLogin() {
     body: JSON.stringify({username, password: password.value}),
    });
    csrf = data.csrf || '';
-   sessionStorage.setItem('hotel.csrf', csrf);
    page = 'rooms';
    status.textContent = '登录成功';
    setLabel('已登录');
@@ -672,7 +692,7 @@ function shellContent(content) {
    <details class="sidebar-bottom account-panel">
     <summary aria-label="当前账号，${displayName}，${role}" title="当前账号">
      <span class="avatar" aria-hidden="true">${h(state.user.username.slice(0, 1).toUpperCase())}</span>
-     <span class="user-copy"><strong>${displayName}</strong><small>${role}</small></span>
+     <span class="user-copy"><strong>${displayName}</strong><small>${displayName === role ? h(state.user.username) : role}</small></span>
      <span class="account-more" aria-hidden="true">⋮</span>
     </summary>
     <div class="account-menu">
@@ -716,7 +736,12 @@ function render() {
  $('#app').innerHTML=shellContent((views[page]||renderRooms)());
  bindShell();
 }
-function heading(title,subtitle,buttons='') {return `<div class="page-heading"><div><h1>${h(title)}</h1><p>${h(subtitle)}</p></div><div class="page-actions">${buttons}</div></div>`;}
+function heading(title,subtitle,buttons='') {
+ return `<div class="page-heading">
+  <div><h1>${h(title)}</h1>${subtitle ? `<p>${h(subtitle)}</p>` : ''}</div>
+  ${buttons ? `<div class="page-actions">${buttons}</div>` : ''}
+ </div>`;
+}
 function stats(items) {
  return `<dl class="stats-grid">${items.map(item => `<div class="stat-card">
   <dt class="stat-label"><span class="stat-icon" aria-hidden="true">${icon(item.icon || 'room')}</span>${h(item.label)}</dt>
@@ -728,12 +753,87 @@ function panel(title,subtitle,body,actions='',bodyClass='panel-body') {return `<
 function table(headers,rows) {return rows.length?`<div class="table-wrap"><table><thead><tr>${headers.map(x=>`<th>${h(x)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:empty();}
 function searchBox(placeholder='搜索名称或编号') {return `<div class="search-box">${icon('search')}<input id="view-search" type="search" placeholder="${h(placeholder)}" value="${h(searchText)}" aria-label="${h(placeholder)}"></div>`;}
 function printableButtons(exportName='groups') {return `<button class="btn small" data-action="print">${icon('print')}打印</button><button class="btn small" data-action="export" data-id="${h(exportName)}">${icon('download')}导出 CSV</button>`;}
+const roomNumberOrder = new Intl.Collator('zh-CN', {numeric:true, sensitivity:'base'});
+function roomFloor(room) {
+ const number = String(room.room_no);
+ return /^\d{3,4}$/.test(number) ? Number(number.slice(0, -2)) : Infinity;
+}
+
+function roomsInOrder(rooms) {
+ return [...rooms].sort((a,b) => roomFloor(a) - roomFloor(b) || roomNumberOrder.compare(a.room_no, b.room_no));
+}
+
+function floorSections(rooms, gridClass, renderCard) {
+ const floors = new Map();
+ for (const room of roomsInOrder(rooms)) {
+  const floor = roomFloor(room);
+  if (!floors.has(floor)) floors.set(floor, []);
+  floors.get(floor).push(room);
+ }
+ return Array.from(floors, ([floor, group]) => {
+  const label = Number.isFinite(floor) ? `${floor} 楼` : '其他房号';
+  return `<section class="room-floor" aria-label="${label}">
+   <div class="floor-heading"><strong>${label}</strong><span>${group.length} 间</span></div>
+   <div class="${gridClass}">${group.map(renderCard).join('')}</div>
+  </section>`;
+ }).join('');
+}
+
+function inventoryFilters() {
+ const counts = {ALL: state.rooms.length};
+ for (const room of state.rooms) {
+  const status = room.current_state;
+  counts[status] = (counts[status] || 0) + 1;
+ }
+ const filters = {ALL: '全部客房', ...roomLabels};
+ return `<div class="inventory-filters" role="group" aria-label="按当前房态筛选">
+  ${Object.entries(filters).map(([key, label]) => `
+   <button type="button" class="inventory-filter ${roomClasses[key] || 'all'}" data-room-filter="${key}" aria-pressed="${roomFilter === key}">
+    <span class="inventory-label">${label}</span>
+    <span class="inventory-count number">${counts[key] || 0}</span>
+   </button>`).join('')}
+ </div>`;
+}
+
+function roomCard(room) {
+ const status = room.current_state;
+ const stay = state.bookings.find(b => b.room_id === room.id && b.status === 'IN_HOUSE');
+ const guest = stay?.guest_name || room.occupant_group;
+ const departure = stay ? `${date(stay.end_at).slice(5).replace('-', '/')} 离店` : '';
+ return `<button type="button" class="room-card ${roomClasses[status] || ''}" data-action="room_detail" data-id="${h(room.id)}">
+  <span class="room-top">
+   <strong class="room-number">${h(room.room_no)}</strong>
+   <span class="room-status">${h(roomLabels[status] || status)}</span>
+  </span>
+  <span class="room-type">${h(room.room_type_name)} · ${h(room.capacity)} 人</span>
+  <span class="room-bottom">
+   <span class="room-price">${yuan(room.nightly_rate)} <small>/ 晚</small></span>
+   ${guest ? `<span class="room-stay"><span>${h(guest)}</span>${h(departure)}</span>` : ''}
+  </span>
+ </button>`;
+}
+
+function roomList() {
+ const term = searchText.trim().toLowerCase();
+ const filtered = state.rooms.filter(room => {
+  if (roomFilter !== 'ALL' && roomFilter !== room.current_state) return false;
+  return `${room.room_no} ${room.room_type_name} ${room.occupant_group || ''}`.toLowerCase().includes(term);
+ });
+ return floorSections(filtered, 'room-grid', roomCard) || empty('没有符合条件的客房', '调整房态筛选或搜索关键词。');
+}
+
 function renderRooms() {
- const counts={};for(const room of state.rooms)counts[room.current_state]=(counts[room.current_state]||0)+1;
- const filtered=state.rooms.filter(r=>(roomFilter==='ALL'||r.current_state===roomFilter)&&`${r.room_no} ${r.room_type_name} ${r.occupant_group||''}`.toLowerCase().includes(searchText.toLowerCase()));
- const roomCards=filtered.map(r=>{const booking=state.bookings.find(b=>b.room_id===r.id&&b.status==='IN_HOUSE');return `<button class="room-card ${h(roomClasses[r.current_state]||'')}" data-action="room_detail" data-id="${h(r.id)}"><div class="room-top"><strong class="room-number">${h(r.room_no)}</strong>${badge(roomLabels[r.current_state]||r.current_state,tones[r.current_state])}</div><div class="room-type">${h(r.room_type_name)} · ${h(r.capacity)}人</div><div class="room-detail">${h(booking?.guest_name||r.occupant_group||(r.current_state==='DIRTY'?'等待保洁完成':r.current_state==='MAINTENANCE'?'计划时段内暂停使用':r.current_state==='PAUSED'?'客房暂未开放':'可查询日期并预订'))}</div><div class="room-bottom"><span>${booking?`${date(booking.end_at).slice(5)} 预计离店`:'挂牌房价'}</span><span class="room-price">${yuan(r.nightly_rate)} / 晚</span></div></button>`;}).join('');
- const buttons=can('create_group')?`<button class="btn primary" data-action="create_group">${icon('plus')}新建预订</button>`:'';
- return heading('房态工作台','查看当前客房状态，接续今日的接待与服务。',buttons)+stats([{label:'客房总数',value:state.rooms.length,unit:'间',note:'当前酒店客房',icon:'room'},{label:'空净客房',value:counts.AVAILABLE||0,unit:'间',note:'预订前请先核对时段',icon:'check'},{label:'当前在住',value:counts.OCCUPIED||0,unit:'间',note:'已办理入住的客房',icon:'guest'},{label:'待保洁',value:counts.DIRTY||0,unit:'间',note:`维修中 ${counts.MAINTENANCE||0} 间`,icon:'clean'}])+panel('客房总览','房态按当前营业时刻展示；区间能否预订以报价核验为准。',`<div class="toolbar"><div class="tabs">${[['ALL','全部'],['AVAILABLE','空净房'],['OCCUPIED','在住'],['DIRTY','待保洁'],['MAINTENANCE','维修中']].map(([id,label])=>`<button class="tab ${roomFilter===id?'active':''}" data-room-filter="${id}">${label}<span class="count">${id==='ALL'?state.rooms.length:counts[id]||0}</span></button>`).join('')}</div>${searchBox('搜索房号、房型或团队')}</div><div class="room-grid">${roomCards||empty('没有符合条件的客房','调整房态筛选或搜索关键词。')}</div>`)+renderToday();
+ let buttons = '';
+ if (can('create_room')) buttons += `<button class="btn" data-action="create_room">${icon('room')}新增客房</button>`;
+ if (can('create_group')) buttons += `<button class="btn primary" data-action="create_group">${icon('plus')}新建预订</button>`;
+ return heading('房态工作台', '', buttons) + inventoryFilters() + `
+  <section class="inventory">
+   <div class="inventory-head">
+    <h2>${roomFilter === 'ALL' ? '客房总览' : roomLabels[roomFilter]}</h2>
+    ${searchBox('搜索房号、房型或团队')}
+   </div>
+   <div id="room-list">${roomList()}</div>
+  </section>` + renderToday();
 }
 function renderToday() {
  if(roleIs('HOUSEKEEPER'))return '';
@@ -759,7 +859,7 @@ function verification(g) {
  return badge('待核验','amber');
 }
 function renderGuests() {
- const rows=state.guests.filter(g=>`${g.name} ${g.phone}`.toLowerCase().includes(searchText.toLowerCase())).map(g=>`<tr><td class="cell-main">${h(g.name)}</td><td>${h(g.phone)}</td><td>${h(({ID_CARD:'居民身份证',PASSPORT:'护照',OTHER:'其他'})[g.document_type]||g.document_type)}<div class="cell-secondary">后四位 ${h(g.document_last4)}</div></td><td>${verification(g)}</td><td>${h(dt(g.created_at))}</td><td>${can('verify_guest')?actionButton('verify_guest','人工核验',g.id):'<span class="muted small">只读</span>'}</td></tr>`);
+ const rows=state.guests.filter(g=>`${g.name} ${g.phone}`.toLowerCase().includes(searchText.toLowerCase())).map(g=>`<tr><td class="cell-main">${h(g.name)}</td><td>${h(g.phone)}</td><td>${h(({ID_CARD:'居民身份证',PASSPORT:'护照',OTHER:'其他'})[g.document_type]||g.document_type)}<div class="cell-secondary">${g.document_last4 ? '后四位 ' + h(g.document_last4) : '已隐藏'}</div></td><td>${verification(g)}</td><td>${h(dt(g.created_at))}</td><td>${can('verify_guest')?actionButton('verify_guest','人工核验',g.id):'<span class="muted small">只读</span>'}</td></tr>`);
  return heading('客户与核验','仅保存演示所需的证件后四位，入住前须核验所有同住人。',can('register_guest')?`<button class="btn primary" data-action="register_guest">${icon('plus')}登记客户</button>`:'')+`<div class="notice">人工核验用于记录工作人员查验结果。课堂演示不替代旅馆实名登记，也不表示已连接外部身份核验平台。</div>`+panel('客户档案',`${state.guests.length} 位客户`,`<div class="toolbar"><span class="muted small">工作人员根据证件实物完成核验</span>${searchBox('搜索姓名或联系电话')}</div>${table(['姓名','联系电话','证件信息','核验状态','登记时间','操作'],rows)}`);
 }
 function renderCleaning() {
@@ -772,7 +872,7 @@ function renderPricing() {
  const types=`<div class="room-grid">${state.room_types.map(t=>`<div class="room-card available"><div class="room-top"><strong style="font-size:18px">${h(t.name)}</strong>${badge(`${t.capacity}人`,'blue')}</div><div class="room-type">默认挂牌价格</div><div class="room-detail">${yuan(t.nightly_rate)} / 晚</div><div class="room-bottom"><span>小时房价格</span><span class="room-price">${yuan(t.hourly_rate)} / 小时</span></div></div>`).join('')}</div>`;
  const rates=state.rates.map(r=>`<tr><td>${h(r.stay_date)}</td><td>${h(byId('room_types',r.room_type_id)?.name||'—')}</td><td>${yuan(r.nightly_rate)}</td><td>${yuan(r.hourly_rate)}</td><td>${h(r.reason)}</td></tr>`);
  const calendar=state.calendar.map(r=>`<tr><td>${h(r.stay_date)}</td><td>${h(byId('room_types',r.room_type_id)?.name||'—')}</td><td>${badge(Number(r.is_open)?'开放':'暂停预订',Number(r.is_open)?'green':'red')}</td><td>${h(r.reason)}</td></tr>`);
- const maintenance=state.maintenance.map(m=>`<tr><td><strong>${h(byId('rooms',m.room_id)?.room_no||'—')}</strong></td><td>${h(dt(m.start_at))}<div class="cell-secondary">至 ${h(dt(m.end_at))}</div></td><td>${h(m.reason)}</td><td>${badge(m.status==='CANCELLED'?'已取消':'计划有效',m.status==='CANCELLED'?'':'amber')}</td><td>${m.status==='PLANNED'&&can('cancel_maintenance')?actionButton('cancel_maintenance','取消计划',m.id):'—'}</td></tr>`);
+ const maintenance=state.maintenance.map(m=>`<tr><td><strong>${h(m.room_no||byId('rooms',m.room_id)?.room_no||'—')}</strong></td><td>${h(dt(m.start_at))}<div class="cell-secondary">至 ${h(dt(m.end_at))}</div></td><td>${h(m.reason)}</td><td>${badge(m.status==='CANCELLED'?'已取消':'计划有效',m.status==='CANCELLED'?'':'amber')}</td><td>${m.status==='PLANNED'&&can('cancel_maintenance')?actionButton('cancel_maintenance','取消计划',m.id):'—'}</td></tr>`);
  return heading('房价与维修','按日期调整新预订报价，已生成的房费快照保持原值。')+panel('房型基础价格','日历价格优先于挂牌价格，报价由服务端按时段核算。',types,controls)+`<div class="two-grid">${panel('日历价格','仅列出已设置的日期，未设置时使用默认价格。',table(['日期','房型','每晚价格','每小时价格','说明'],rates))}${panel('房型开放日历','暂停预订不会覆盖已存在的资源占用。',table(['日期','房型','开放状态','说明'],calendar))}</div>`+panel('客房维修计划','维修按计划时段生效，与住宿共用客房时段资源。',table(['房号','维修时段','原因','状态','操作'],maintenance),can('schedule_maintenance')?actionButton('schedule_maintenance','新增维修计划','','small'):'');
 }
 function renderFinance() {
@@ -804,14 +904,35 @@ function bindShell() {
  const themeButtons = $$('[data-workspace-theme]');
  themeButtons.forEach(button => button.addEventListener('click', event => changeThemeFrom(event, button.dataset.workspaceTheme)));
  $$('[data-page]').forEach(el=>el.addEventListener('click',()=>switchWorkspace(el)));
- $$('[data-action]').forEach(el=>el.addEventListener('click',()=>handleAction(el.dataset.action,el.dataset.id).catch(err=>notify(err.message,'error'))));
- $$('[data-room-filter]').forEach(el=>el.addEventListener('click',()=>{roomFilter=el.dataset.roomFilter;render();}));
+ $('.shell').addEventListener('click', event => {
+  const button = event.target.closest('[data-action]');
+  if (button) handleAction(button.dataset.action, button.dataset.id).catch(err => notify(err.message,'error'));
+ });
+ const filters = $$('[data-room-filter]');
+ for (const filter of filters) {
+  filter.addEventListener('click', () => {
+   if (filter.dataset.roomFilter === roomFilter) return;
+   roomFilter = filter.dataset.roomFilter;
+   filters.forEach(button => button.setAttribute('aria-pressed', String(button === filter)));
+   $('.inventory-head h2').textContent = roomLabels[roomFilter] || '客房总览';
+   const list = $('#room-list');
+   list.innerHTML = roomList();
+   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    list.animate([{opacity: .5, transform: 'translateY(5px)'}, {opacity: 1, transform: 'none'}],
+     {duration: 205, easing: 'ease-out'});
+   }
+  });
+ }
  $$('[data-booking-filter]').forEach(el=>el.addEventListener('click',()=>{bookingFilter=el.dataset.bookingFilter;render();}));
  const input = $('#view-search');
  if (input) {
   function applySearch() {
    if (input.value === searchText) return;
    searchText = input.value;
+   if (page === 'rooms') {
+    $('#room-list').innerHTML = roomList();
+    return;
+   }
    const {selectionStart, selectionEnd} = input;
    render();
    const replacement = $('#view-search');
@@ -847,36 +968,295 @@ function openDialog(title,subtitle,body,footer='',wide=false) {
 function openForm(title,subtitle,fields,action,{base={},submit='确认提交',notice='',onSuccess=null,wide=false,transform=null}={}) {
  const form=`<form id="business-form"><div class="dialog-body">${notice?`<div class="notice">${h(notice)}</div>`:''}<div class="form-grid">${fields.map(fieldMarkup).join('')}</div><div class="form-error" role="alert" id="form-error"></div></div><div class="dialog-foot"><button type="button" class="btn" data-close-dialog>取消</button><button type="submit" class="btn primary">${h(submit)}</button></div></form>`;
  openDialog(title,subtitle,form,'',wide);
- $('#business-form',dialog).addEventListener('submit',async event=>{event.preventDefault();const form=event.currentTarget;const button=$('button[type=submit]',form);let payload={...base};for(const f of fields)payload[f.name]=f.type==='checkbox'?form.elements[f.name].checked:form.elements[f.name].value.trim();if(transform)payload=transform(payload);button.disabled=true;$('#form-error',dialog).textContent='';try{const result=await runAction(action,payload);dialog.close();await refresh();if(onSuccess)await onSuccess(result,payload);else notify('操作成功，数据已更新。');}catch(err){$('#form-error',dialog).textContent=err.message;button.disabled=false;}});
+ const formElement = $('#business-form',dialog);
+ formElement.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = $('button[type=submit]', formElement);
+  const error = $('#form-error', formElement);
+  if (button.disabled) return;
+  let payload = {...base};
+  for (const field of fields) {
+   const input = formElement.elements[field.name];
+   payload[field.name] = field.type === 'checkbox' ? input.checked : input.value.trim();
+  }
+  button.disabled = true;
+  error.textContent = '';
+  try {
+   if (transform) payload = transform(payload);
+   const result = await runAction(action, payload);
+   if (!state) return;
+   if (formElement.isConnected) dialog.close();
+   await refresh();
+   if (!state) return;
+   if (onSuccess) await onSuccess(result, payload);
+   else notify('操作成功，数据已更新。');
+  } catch (err) {
+   if (formElement.isConnected && dialog.open) error.textContent = err.message;
+   else if (state) notify(err.message, 'error');
+   button.disabled = false;
+  }
+ });
 }
 function confirmAction(title,detail,action,payload,success='操作成功，数据已更新。') {
  openForm(title,detail,[],action,{base:payload,submit:'确认操作',onSuccess:()=>notify(success)});
 }
 const groupOptions=()=>options('groups',g=>`${g.group_no} · ${g.name}${g.archived?'（已归档）':''}`);
 const guestOptions=()=>options('guests',g=>`${g.name} · ${g.phone}`);
-const roomOptions=()=>options('rooms',r=>`${r.room_no} · ${r.room_type_name} · ${roomLabels[r.current_state]||r.current_state}`);
+const roomOptions = () => roomsInOrder(state.rooms).map(r => ({
+ value:r.id, label:`${r.room_no} · ${r.room_type_name} · ${roomLabels[r.current_state] || r.current_state}`,
+}));
 const typeOptions=()=>options('room_types',t=>t.name);
 const datetimeField=(name,label,value)=>({name,label,type:'datetime-local',value,step:900});
 const moneyField=(name,label,value='',help='以元为单位，最多两位小数。')=>({name,label,value,placeholder:'例如 268.00',help,maxlength:20});
 
-function openBookingForm(preselectedRoom='') {
- const start=`${date(state.clock)}T14:00`,end=`${isoDateOffset(state.clock,1)}T12:00`;
- const fields=[{name:'name',label:'团队或订单名称',span:2,maxlength:80,placeholder:'例如 张先生家庭入住'},{name:'guest_id',label:'联系人',type:'select',options:guestOptions(),placeholder:'选择已登记的客户',span:2},{name:'mode',label:'住宿类型',type:'select',value:'NIGHT',options:[{value:'NIGHT',label:'间夜房'},{value:'HOURLY',label:'小时房'}]}, {name:'request_no',label:'预订业务号',value:requestNo('BK'),maxlength:40,help:'用于识别重复提交，可使用前台业务编号。'},datetimeField('start_at','入住时间',start),datetimeField('end_at','离店时间',end)];
- const rooms=state.rooms.filter(r=>Number(r.active)!==0);
- openDialog('新建预订','可同时选择多间客房。先核对时段和报价，再确认预订。',`<form id="booking-form"><div class="dialog-body"><div class="form-grid">${fields.map(fieldMarkup).join('')}</div><div class="room-selection"><h3>选择客房</h3><div class="picker-grid">${rooms.map(r=>`<label class="pick-option"><input type="checkbox" name="room_ids" value="${h(r.id)}" ${r.id===preselectedRoom?'checked':''}><span>${h(r.room_no)} · ${h(r.room_type_name)}<small>${h(roomLabels[r.current_state]||r.current_state)} · ${yuan(r.nightly_rate)}/晚</small></span></label>`).join('')}</div></div><div class="notice">间夜房统一按入住日14:00、离店日12:00报价。小时房1至24小时，时间须为15分钟刻度。当前空净房不代表所选时段一定可订。</div><div id="quote-result"></div><div class="form-error" id="form-error" role="alert"></div></div><div class="dialog-foot"><button type="button" class="btn" data-close-dialog>取消</button><button type="button" class="btn" id="quote-button">核对空房与报价</button><button type="submit" class="btn primary" id="create-booking-button" disabled>确认预订</button></div></form>`,'',true);
- const form=$('#booking-form',dialog);let quotedSignature='';
- const collect=()=>{const p={};fields.forEach(f=>p[f.name]=form.elements[f.name].value.trim());p.room_ids=$$('input[name=room_ids]:checked',form).map(e=>e.value);return p;};
- const signature=p=>JSON.stringify([p.mode,p.room_ids,p.start_at,p.end_at]);
- const clearQuote=()=>{quotedSignature='';$('#create-booking-button',form).disabled=true;$('#quote-result',form).innerHTML='';};
- form.addEventListener('input',event=>{if(['room_ids','mode','start_at','end_at'].includes(event.target.name))clearQuote();});
- form.elements.mode.addEventListener('change',()=>{if(form.elements.mode.value==='HOURLY'){const rounded=quarterClock(state.clock);form.elements.start_at.value=rounded;form.elements.end_at.value=isoMinutesOffset(rounded,120);}else{form.elements.start_at.value=start;form.elements.end_at.value=end;}clearQuote();});
- $('#quote-button',form).addEventListener('click',async()=>{const p=collect();$('#form-error',form).textContent='';if(!p.room_ids.length){$('#form-error',form).textContent='请至少选择一间客房。';return;}const btn=$('#quote-button',form);btn.disabled=true;try{const q=await runAction('quote',{mode:p.mode,room_ids:p.room_ids,start_at:p.start_at,end_at:p.end_at});quotedSignature=signature(p);$('#quote-result',form).innerHTML=`<div class="quote-box"><h3>所选时段可以预订</h3><div class="quote-lines"><span>客房数 <strong>${p.room_ids.length}</strong></span><span>房费合计 <strong>${yuan(q.total)}</strong></span></div><div class="quote-details">${(q.lines||[]).map(l=>`${h(l.room_no||byId('rooms',l.room_id)?.room_no)} · ${h(l.description)} · ${yuan(l.amount)}`).join('<br>')}</div></div>`;$('#create-booking-button',form).disabled=false;}catch(err){clearQuote();$('#form-error',form).textContent=err.message;}finally{btn.disabled=false;}});
- form.addEventListener('submit',async event=>{event.preventDefault();const p=collect();if(signature(p)!==quotedSignature){$('#form-error',form).textContent='客房或时段已变化，请重新核对报价。';return;}const btn=$('#create-booking-button',form);btn.disabled=true;try{const result=await runAction('create_group',p);dialog.close();await refresh();notify(`预订成功${result.group_no?`，团队编号 ${result.group_no}`:''}。`);page='bookings';render();}catch(err){$('#form-error',form).textContent=err.message;btn.disabled=false;}});
+const availabilityLabels = {
+ AVAILABLE: '可订', RESERVED: '已预订', OCCUPIED: '在住', MAINTENANCE: '维修占用',
+ DIRTY: '待保洁', PAUSED: '已停用', CLOSED: '房型停售',
+};
+
+function bookingRoomCard(room, selected) {
+ const available = room.status === 'AVAILABLE';
+ return `<label class="pick-option">
+  <input type="checkbox" name="room_ids" value="${h(room.id)}" ${available ? '' : 'disabled'} ${selected ? 'checked' : ''}>
+  <span class="pick-info">
+   <span><strong>${h(room.room_no)}</strong><span class="pick-type">${h(room.room_type_name)}</span></span>
+   <small><span class="pick-status">${availabilityLabels[room.status] || '不可订'}</span>${available ? `<span class="number">${yuan(room.total)}</span>` : ''}</small>
+  </span>
+ </label>`;
 }
+
+function openBookingForm(preselectedRoom='') {
+ const fields = [
+  {name:'name', label:'团队或订单名称', maxlength:80, placeholder:'例如 张先生家庭入住'},
+  {name:'guest_id', label:'联系人', type:'select', options:guestOptions(), placeholder:'选择已登记的客户'},
+  {name:'mode', label:'住宿类型', type:'select', options:[{value:'NIGHT',label:'间夜房'},{value:'HOURLY',label:'小时房'}]},
+  {name:'request_no', label:'预订业务号', value:requestNo('BK'), maxlength:40},
+ ];
+ openDialog('新建预订', '可多选客房，房价为所选时段的总价。', `
+  <form id="booking-form">
+   <div class="dialog-body">
+    <div class="form-grid">${fields.map(fieldMarkup).join('')}</div>
+    <div class="form-grid" id="stay-fields"></div>
+    <section class="room-selection">
+     <div class="selection-heading"><h3>选择客房</h3><span id="availability-count" role="status"></span></div>
+     <div class="form-error" id="form-error" role="alert"></div>
+     <div id="room-results"></div>
+    </section>
+    <div id="quote-result"></div>
+   </div>
+   <div class="dialog-foot">
+    <div id="booking-total" aria-live="polite"></div>
+    <button type="button" class="btn" data-close-dialog>取消</button>
+    <button type="submit" class="btn primary" id="create-booking-button" disabled>确认预订</button>
+   </div>
+  </form>`, '', true);
+ const form = $('#booking-form', dialog);
+ const results = $('#room-results', form);
+ const count = $('#availability-count', form);
+ const error = $('#form-error', form);
+ const submit = $('#create-booking-button', form);
+ const selected = new Set(preselectedRoom ? [preselectedRoom] : []);
+ let rooms = [];
+ let revision = 0;
+ let timer;
+ let submitting = false;
+
+ function syncDeparture() {
+  const {mode, start_at, end_at} = form.elements;
+  const arrival = start_at.value;
+  if (!arrival) {
+   end_at.value = '';
+   return;
+  }
+  end_at.value = mode.value === 'HOURLY' ? isoMinutesOffset(arrival, 120) : isoDateOffset(arrival, 1);
+ }
+
+ function setStayFields() {
+  // 日期控件使用设备本地时间，转成 ISO 格式前抵消浏览器的时区偏移。
+  const deviceTime = new Date();
+  const now = new Date(deviceTime.getTime() - deviceTime.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  const arrivalDate = date(form.elements.start_at?.value || now);
+  const rounded = quarterClock(now);
+  const arrivalTime = arrivalDate === date(now) ? rounded : arrivalDate + rounded.slice(10);
+  const dates = form.elements.mode.value === 'HOURLY' ? [
+   datetimeField('start_at', '入住时间', arrivalTime),
+   datetimeField('end_at', '离店时间', ''),
+  ] : [
+   {name:'start_at', type:'date', label:'入住日期 · 14:00', value:arrivalDate},
+   {name:'end_at', type:'date', label:'离店日期 · 12:00'},
+  ];
+  $('#stay-fields', form).innerHTML = dates.map(fieldMarkup).join('');
+  syncDeparture();
+ }
+
+ function period() {
+  const {mode, start_at, end_at} = form.elements;
+  const nightly = mode.value === 'NIGHT';
+  return {
+   mode:mode.value,
+   start_at:start_at.value + (nightly ? 'T14:00' : ''),
+   end_at:end_at.value + (nightly ? 'T12:00' : ''),
+  };
+ }
+
+ function updateTotal() {
+  const picks = rooms.filter(room => selected.has(room.id));
+  const total = picks.reduce((sum, room) => sum + room.total, 0);
+  submit.disabled = submitting || !picks.length || picks.length > 20;
+  $('#booking-total', form).innerHTML = picks.length
+   ? `已选 ${picks.length} 间 <strong>${yuan(total)}</strong>` : '';
+  $('#quote-result', form).innerHTML = picks.length ? `
+   <details class="quote-breakdown">
+    <summary>房费明细</summary>
+    ${picks.flatMap(room => room.lines.map(line => {
+     const description = line.description.startsWith(room.room_no + ' ') ? line.description : `${room.room_no} · ${line.description}`;
+     return `<div><span>${h(description)}</span><strong>${yuan(line.amount)}</strong></div>`;
+    })).join('')}
+   </details>` : '';
+  return total;
+ }
+
+ function queryRooms(delay = 0, message = '') {
+  const current = ++revision;
+  clearTimeout(timer);
+  error.textContent = message;
+  rooms = [];
+  updateTotal();
+  results.inert = true;
+  results.setAttribute('aria-busy','true');
+  const complete = form.elements.start_at.value && form.elements.end_at.value;
+  count.textContent = complete ? '查询中…' : '请选择入住和离店时间';
+  if (!complete) {
+   results.replaceChildren();
+   results.removeAttribute('aria-busy');
+   return;
+  }
+  const stay = period();
+  timer = setTimeout(async () => {
+   if (!form.isConnected || !dialog.open) return;
+   try {
+    const data = await runAction('room_availability', stay);
+    if (current !== revision || !form.isConnected) return;
+    rooms = data.rooms;
+    const available = new Set(rooms.filter(room => room.status === 'AVAILABLE').map(room => room.id));
+    const excluded = [];
+    for (const id of selected) {
+     if (available.has(id)) continue;
+     const room = rooms.find(r => r.id === id);
+     const number = room?.room_no || byId('rooms', id)?.room_no || '客房';
+     excluded.push(`${number} ${room ? availabilityLabels[room.status] : '已移除'}`);
+     selected.delete(id);
+    }
+    count.textContent = `${available.size} / ${rooms.length} 间可订`;
+    results.innerHTML = floorSections(rooms, 'picker-grid', room => bookingRoomCard(room, selected.has(room.id)))
+     || empty('暂无客房', '请联系经理添加客房。');
+    if (excluded.length) {
+     error.textContent = '已取消勾选：' + excluded.join('、');
+    }
+    updateTotal();
+    if (message) error.scrollIntoView({block:'nearest'});
+   } catch (err) {
+    if (current !== revision) return;
+    count.textContent = '';
+    results.replaceChildren();
+    error.textContent = err.message;
+    error.scrollIntoView({block:'nearest'});
+   } finally {
+    if (current === revision) {
+     results.inert = false;
+     results.removeAttribute('aria-busy');
+    }
+   }
+  }, delay);
+ }
+
+ form.elements.mode.addEventListener('change', () => {
+  setStayFields();
+  queryRooms();
+ });
+ $('#stay-fields', form).addEventListener('input', event => {
+  if (event.target.name === 'start_at') syncDeparture();
+  queryRooms(200);
+ });
+ results.addEventListener('change', event => {
+  const input = event.target;
+  if (input.name !== 'room_ids' || input.disabled) return;
+  error.textContent = '';
+  if (input.checked && selected.size >= 20) {
+   input.checked = false;
+   error.textContent = '单次最多预订 20 间客房。';
+   return;
+  }
+  if (input.checked) selected.add(input.value);
+  else selected.delete(input.value);
+  updateTotal();
+ });
+ form.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (submit.disabled || submitting) return;
+  const payload = {...period(), room_ids:[...selected], expected_total:updateTotal()};
+  for (const field of fields) payload[field.name] = form.elements[field.name].value.trim();
+  submitting = true;
+  submit.disabled = true;
+  $('.dialog-body', form).inert = true;
+  try {
+   const result = await runAction('create_group', payload);
+   if (form.isConnected) dialog.close();
+   page = 'bookings';
+   await refresh();
+   notify(`预订成功${result.group_no ? `，团队编号 ${result.group_no}` : ''}。`);
+  } catch (err) {
+   submitting = false;
+   $('.dialog-body', form).inert = false;
+   queryRooms(0, err.message);
+  }
+ });
+ setStayFields();
+ queryRooms();
+}
+
+function roomOwnerField(room) {
+ const users = state.users.filter(user => Number(user.active));
+ const owner = users.find(user => user.employee_id === room?.employee_id);
+ return {
+  name: 'responsible_user_id', label: '客房负责人', type: 'select', span: 2,
+  options: users.map(user => {
+   const role = roleLabels[user.role] || user.role;
+   const label = user.display_name === role ? role : `${user.display_name} · ${role}`;
+   return {value: user.id, label};
+  }),
+  value: owner?.id || '', placeholder: '选择在职工作人员',
+ };
+}
+
+function openCreateRoom() {
+ openForm('新增客房', '房价和入住人数沿用所选房型。', [
+  {name: 'room_no', label: '房号', placeholder: '例如 305 或 A-305', maxlength: 12},
+  {name: 'room_type_id', label: '房型', type: 'select', options: typeOptions(), placeholder: '选择房型'},
+  roomOwnerField(),
+ ], 'create_room', {
+  submit: '新增客房',
+  onSuccess(result) {
+   if (roomFilter !== 'ALL' || searchText) {
+    roomFilter = 'ALL';
+    searchText = '';
+    render();
+   }
+   notify(`已${result.restored ? '恢复' : '新增'}客房 ${result.room_no}。`);
+  },
+ });
+}
+
 function roomDetail(id) {
  const r=byId('rooms',id);if(!r)return;
  const bookings=state.bookings.filter(b=>b.room_id===id&&!['CANCELLED','CHECKED_OUT'].includes(b.status));
- openDialog(`${r.room_no} · ${r.room_type_name}`,'物理房态与预订时段分别核验。',`<div class="dialog-body"><div class="detail-grid"><div><div class="detail-label">当前状态</div>${badge(roomLabels[r.current_state]||r.current_state,tones[r.current_state])}</div><div><div class="detail-label">入住容量</div><div class="detail-value">${h(r.capacity)} 人</div></div><div><div class="detail-label">挂牌间夜价格</div><div class="detail-value">${yuan(r.nightly_rate)} / 晚</div></div><div><div class="detail-label">挂牌小时价格</div><div class="detail-value">${yuan(r.hourly_rate)} / 小时</div></div></div><h3 style="margin-top:25px">未完成的住宿明细</h3>${bookings.length?bookings.map(b=>`<div class="mini-item"><div><strong>${h(b.guest_name)} · ${h(b.group_no)}</strong><small>${h(dt(b.start_at))} 至 ${h(dt(b.end_at))}</small></div>${actionButton('booking_detail','查看',b.id)}</div>`).join(''):empty('暂无未完成住宿','可查询所需日期后预订。')}</div>`,`${can('create_group')?actionButton('book_this_room','预订此房',id,'primary'):''}${can('update_room')?actionButton('update_room','维护客房',id):''}<button class="btn" data-close-dialog>关闭</button>`);
+ const actions = [
+  can('remove_room') ? actionButton('remove_room', '移除客房', id, 'danger') : '',
+  can('update_room') ? actionButton('update_room', '维护客房', id, '') : '',
+  can('create_group') && Number(r.active) ? actionButton('book_this_room', '预订此房', id, 'primary') : '',
+  '<button class="btn" data-close-dialog>关闭</button>',
+ ].join('');
+ openDialog(`${r.room_no} · ${r.room_type_name}`,'物理房态与预订时段分别核验。',`<div class="dialog-body"><div class="detail-grid"><div><div class="detail-label">当前状态</div>${badge(roomLabels[r.current_state]||r.current_state,tones[r.current_state])}</div><div><div class="detail-label">入住容量</div><div class="detail-value">${h(r.capacity)} 人</div></div><div><div class="detail-label">挂牌间夜价格</div><div class="detail-value">${yuan(r.nightly_rate)} / 晚</div></div><div><div class="detail-label">挂牌小时价格</div><div class="detail-value">${yuan(r.hourly_rate)} / 小时</div></div></div><h3 style="margin-top:25px">未完成的住宿明细</h3>${bookings.length?bookings.map(b=>`<div class="mini-item"><div><strong>${h(b.guest_name)} · ${h(b.group_no)}</strong><small>${h(dt(b.start_at))} 至 ${h(dt(b.end_at))}</small></div>${actionButton('booking_detail','查看',b.id)}</div>`).join(''):empty('暂无未完成住宿','可查询所需日期后预订。')}</div>`,actions);
 }
 function bookingDetail(id) {
  const b=byId('bookings',id);if(!b)return;const g=byId('groups',b.group_id);
@@ -891,8 +1271,20 @@ function groupDetail(id) {
 }
 
 async function handleAction(action,id='') {
- if(action==='logout'){try{await api('/api/logout',{method:'POST',body:'{}'});}finally{csrf='';sessionStorage.removeItem('hotel.csrf');dialog.close();showLogin();}return;}
- if(action==='refresh'){await refresh();notify('已读取最新业务数据。','info');return;}
+ if (action === 'logout') {
+  try {
+   await api('/api/logout', {method:'POST', body:'{}'});
+  } catch (err) {
+   if (err.status !== 401) throw new Error('退出未完成，请刷新后重试。');
+  }
+  showLogin();
+  return;
+ }
+ if (action === 'refresh') {
+  await refresh();
+  if (state) notify('已读取最新业务数据。','info');
+  return;
+ }
  if(action==='print'){window.print();return;}
  if(action==='export'){exportCSV(id);return;}
  if(action==='room_detail'){roomDetail(id);return;}
@@ -919,7 +1311,24 @@ async function handleAction(action,id='') {
  case 'clean':confirmAction('确认保洁完成',`${byId('tasks',id)?.room_no||''} 客房。请确认现场清洁已完成；有实际在住客人的房间不能完成该任务。`,action,{task_id:id},'保洁完成，房态已更新。');break;
  case 'set_rate':openForm('设置日历价格','只影响指定日期的新报价，不改变历史房费快照。',[{name:'room_type_id',label:'房型',type:'select',options:typeOptions()},{name:'stay_date',label:'日期',type:'date',value:date(state.clock)},moneyField('nightly_rate','每晚价格'),moneyField('hourly_rate','每小时价格'),{name:'reason',label:'调整说明',span:2,maxlength:200}],action,{submit:'保存日历价格'});break;
  case 'set_calendar':openForm('设置房型开放','暂停某日新预订前，系统会检查已有资源占用。',[{name:'room_type_id',label:'房型',type:'select',options:typeOptions()},{name:'stay_date',label:'日期',type:'date',value:date(state.clock)},{name:'is_open',label:'当日允许新预订',type:'checkbox',value:true,span:2},{name:'reason',label:'设置原因',span:2,maxlength:200}],action,{submit:'保存开放设置'});break;
- case 'update_room':{if(!r)throw new Error('请从客房详情打开维护表单。');const activeUsers=state.users.filter(u=>Number(u.active));openForm('维护客房',`${r.room_no} · 设置客房负责人及运营状态。`,[{name:'responsible_user_id',label:'客房负责人',type:'select',options:activeUsers.map(u=>({value:u.id,label:`${u.display_name} · ${roleLabels[u.role]||u.role}`})),value:activeUsers.find(u=>u.employee_id===r.employee_id)?.id||'',placeholder:'选择在职工作人员',span:2},{name:'active',label:'允许客房运营',type:'checkbox',value:Number(r.active)!==0,span:2}],action,{base:{room_id:id},submit:'保存客房设置',notice:'停用前会检查在住及未完成的资源占用，负责人和运营状态的变更均留有记录。'});break;}
+ case 'create_room':
+  openCreateRoom();
+  break;
+ case 'remove_room':
+  if (!r) throw new Error('请刷新房态后重试。');
+  openForm(`移除 ${r.room_no} 房？`, r.room_type_name, [], action, {
+   base: {room_id: id}, submit: '确认移除',
+   notice: '移除后，所有岗位的客房总数将减少一间。历史订单和账单保留，可通过新增相同房号恢复。',
+   onSuccess: () => notify(`已移除客房 ${r.room_no}。`),
+  });
+  break;
+ case 'update_room':
+  if (!r) throw new Error('请从客房详情打开维护表单。');
+  openForm('维护客房', `${r.room_no} · 设置客房负责人及运营状态。`, [
+   roomOwnerField(r),
+   {name:'active', label:'允许客房运营', type:'checkbox', value:Number(r.active)!==0, span:2},
+  ], action, {base:{room_id:id}, submit:'保存客房设置', notice:'临时停用的房间仍计入客房总数，重新启用后可继续接待。'});
+  break;
  case 'schedule_maintenance':openForm('新增维修计划','计划时段不能与已分配住宿重叠，当前在住客房不能安排维修。',[{name:'room_id',label:'客房',type:'select',options:roomOptions(),span:2},datetimeField('start_at','开始时间',now),datetimeField('end_at','结束时间',isoMinutesOffset(now,120)),{name:'reason',label:'维修原因',type:'textarea',maxlength:200,span:2}],action,{submit:'保存维修计划'});break;
  case 'cancel_maintenance':confirmAction('取消维修计划','取消后释放该计划的资源时段，并保留原计划记录。',action,{maintenance_id:id});break;
  case 'set_clock':openForm('调整课堂演示时钟','仅课堂演示允许。推进时间会影响入住、退房和超时费判断。',[datetimeField('now','新的营业时刻',now)],action,{submit:'更新演示时钟',notice:'该功能只改变演示业务时钟，认证会话和审计时间仍使用服务器真实时刻。'});break;
@@ -962,7 +1371,11 @@ function exportCSV(kind) {
  reconciliations:{label:'对账差异',headers:['外部流水号','外部金额元','本地金额元','结果','时间'],rows:state.reconciliations.map(r=>[r.reference,Number(r.provider_amount||0)/100,Number(r.local_amount||0)/100,r.result,dt(r.created_at)])}
  };
  const data=definitions[kind];if(!data)return;
- const cell=value=>{let s=String(value??'');if(typeof value!=='number'&&/^[=+\-@\t\r]/.test(s))s=`'${s}`;return `"${s.replace(/"/g,'""')}"`;};
+ const cell = value => {
+  let text = String(value ?? '');
+  if (typeof value !== 'number' && /^(?:[\t\r\n]|[\s\u0000-\u001f]*[=+\-@＝＋－＠])/.test(text)) text = "'" + text;
+  return `"${text.replace(/"/g,'""')}"`;
+ };
  const csv='\uFEFF'+[data.headers,...data.rows].map(row=>row.map(cell).join(',')).join('\r\n');
  const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8;'}));const link=document.createElement('a');link.href=url;link.download=`泊岸_${data.label}_${date(state.clock)}.csv`;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notify(`已导出${data.label}。`);
 }
